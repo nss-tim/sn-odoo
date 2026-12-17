@@ -122,7 +122,7 @@
                                 <group>
                                     <p>
                                         <small>
-                                            Use this feature to integrate 'Product Special Prices' from your e-commerce platform into Odoo. Here you can link external pricelists with their corresponding Odoo pricelists and then synchronize them. The synchronization is one-way and pulls special pricing data from your e-commerce system to update the pricelists in Odoo, ensuring your system reflects the most up-to-date pricing strategies.
+                                            Map PrestaShop customer groups to Odoo pricelists. The rules of each mapped pricelist are exported to PrestaShop as special prices for that group: changed rules automatically, all rules with "Export Pricelists to PrestaShop". A group can have one pricelist per currency; a group with a single pricelist gets its prices in every currency. "Import Special Prices" reads the special prices that already exist in PrestaShop into the mapped pricelists, once, when you start.
                                         </small>
                                     </p>
                                 </group>
@@ -136,7 +136,23 @@
                                 <button name="run_import_special_prices" string="Import Special Prices" type="object" class="btn btn-secondary btn-sm"/>
                             </div>
                             <div colspan="2">
-                                <field name="pricelist_mapping_ids" nolabel="1"/>
+                                <field name="pricelist_mapping_ids" nolabel="1">
+                                    <list editable="bottom">
+                                        <field name="external_pricelist_id"
+                                               string="PrestaShop Customer Group"
+                                               domain="[('integration_id', '=', parent.id)]"
+                                               options="{'no_create': True}"/>
+                                        <field name="pricelist_id"
+                                               domain="[('company_id', 'in', [parent.company_id, False])]"/>
+                                        <field name="currency_id"/>
+                                        <button name="import_special_prices_mapping"
+                                                type="object"
+                                                string="Synchronize"
+                                                invisible="not pricelist_id"
+                                                icon="fa-refresh"
+                                                class="btn-outline-primary"/>
+                                    </list>
+                                </field>
                             </div>
                         </group>
                     </page>

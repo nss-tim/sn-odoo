@@ -37,6 +37,12 @@ PRODUCT_TYPE_MAP = {
 }
 ROOT_CMS_PAGE_CATEGORY_ID = '1'
 NULL_DATETIME = '0000-00-00 00:00:00'
+# Rows of one customer, one cart or a catalog price rule are PrestaShop's own, not pricelist rules.
+PRICELIST_ROW_FILTERS = {
+    'id_customer': f'[{IS_FALSE}]',
+    'id_cart': f'[{IS_FALSE}]',
+    'id_specific_price_rule': f'[{IS_FALSE}]',
+}
 
 # We store human readable values for Delivery Time field, so we need to map them to
 # PrestaShop values
@@ -720,6 +726,36 @@ class PrestaShopApiClient(AbsApiClient):
 
         return [x['id'] for x in make_list_if_not(value_list)]
 
+    def _customer_read_contexts(self):
+        """Return the shop contexts customers are read from.
+
+        PrestaShop limits customer reads to the request's shop context, and without one the default
+        shop is read.
+
+        :return: list of query parameter dictionaries, one per context to read
+        """
+        if self._client.shop_ids:
+            return [{'id_shop': shop_id} for shop_id in self._client.shop_ids]
+
+        if self._client.id_group_shop:
+            # `id_group_shop` is a context parameter, not a filter: it makes PrestaShop read every
+            # shop of the group, while `filter[id_shop_group]` would only narrow the default shop.
+            return [{'id_group_shop': self._client.id_group_shop}]
+
+        # Read the default shop only: the `shops` resource is not part of the access wizard, and a
+        # key bound to one shop answers 403 for the others.
+        return [{}]
+
+    def _customer_is_in_the_import_scope(self, customer):
+        """Check the customer against the shop settings the import is narrowed to."""
+        if self._client.shop_ids:
+            return customer['id_shop'] in self._client.shop_ids
+
+        if self._client.id_group_shop:
+            return customer['id_shop_group'] == self._client.id_group_shop
+
+        return True
+
     def get_customer_ids(self, date_since=None):
         filters = {}
 
@@ -728,18 +764,42 @@ class PrestaShopApiClient(AbsApiClient):
 
         shop_ids = self._client.shop_ids
         if shop_ids:
+            # Narrow the import to the configured shops even when customers are shared group-wide.
             filters['id_shop'] = f'[{"|".join(shop_ids)}]'
 
-        customers = self._client.model('customer').search_read_by_blocks(
-            filters=filters,
-            fields=['id'],
-            date='1',
-        )
+        # PrestaShop returns only the customers visible from the request's shop context, so read
+        # every context and deduplicate the customers shared between them.
+        customer_ids = []
+        seen = set()
+        for read_context in self._customer_read_contexts():
+            customers = self._client.model('customer').search_read_by_blocks(
+                filters=filters,
+                fields=['id'],
+                date='1',
+                **read_context,
+            )
+            for customer in customers:
+                customer_id = customer['id']
+                if customer_id not in seen:
+                    seen.add(customer_id)
+                    customer_ids.append(customer_id)
 
-        return [customer['id'] for customer in customers]
+        return customer_ids
 
     def get_customer_and_addresses(self, customer_id):
-        customer = self._client.model('customer').read_one(customer_id)
+        # A direct GET is not narrowed to the shop context, so the customer is found in any shop.
+        customer = self._client.model('customer').read_by_id(customer_id)
+
+        if not customer:
+            # The import reports the missing customer.
+            return {}, []
+
+        if not self._customer_is_in_the_import_scope(customer):
+            # A shared customer can be read in an enabled shop while being created in a disabled one.
+            # Skip it here as the customer list does, so both reads cover the same scope.
+            return {}, []
+
+        # Addresses have no shop association, so they are read without a shop context.
         addresses = self._client.model('address').search_read(
             filters={'id_customer': customer_id},
         )
@@ -1130,7 +1190,45 @@ class PrestaShopApiClient(AbsApiClient):
             )
             combination.product_option_values = product_option_values
 
-    def get_special_prices(self, external_codes, **params):
+    def get_currency_ids(self):
+        """ISO code -> PrestaShop id of the active currencies."""
+        rows = self._client.model('currency').search_read(fields=['id', 'iso_code', 'active', 'deleted'])
+
+        return {
+            row['iso_code']: str(row['id']) for row in rows
+            if row['active'] == IS_TRUE and row['deleted'] != IS_TRUE
+        }
+
+    def _rule_currency_id(self, rule):
+        """Currency of the special price a rule writes: its pricelist's when the group has several pricelists.
+
+        A group with one pricelist keeps the rows for every currency, as before.
+        """
+        # Jobs queued before the upgrade carry no currency: they write every currency, as when they were queued.
+        if rule['external_group_id'] in self._settings['multicurrency_group_codes'] and rule.get('currency_code'):
+            return self._settings['currency_ids'][rule['currency_code']]
+
+        return IS_FALSE
+
+    def _price_row_in_scope(self, row, rules):
+        """Whether `rules` may replace an existing special price row.
+
+        A row in a currency of a group with several pricelists belongs to the pricelist of that currency. Other rows
+        are handled as before, rows for every currency left from when the group had one pricelist included.
+        """
+        if row['id_group'] not in self._settings['multicurrency_group_codes'] or row['id_currency'] == IS_FALSE:
+            return True
+
+        return any(
+            rule['external_group_id'] == row['id_group'] and self._rule_currency_id(rule) == row['id_currency']
+            for rule in rules
+        )
+
+    def get_special_prices(self, external_codes, currency_code=None, **params):
+        if currency_code and params.get('id_group') in self._settings['multicurrency_group_codes']:
+            # Rows for every currency are left out: they cannot be told apart between the group's pricelists.
+            params['id_currency'] = self._settings['currency_ids'][currency_code]
+
         shops = self.get_shops()
 
         # Even if there is only one shop (e.g., id_shop=1),
@@ -1152,6 +1250,7 @@ class PrestaShopApiClient(AbsApiClient):
         params.update(
             id_shop=f'[{join_shop_ids}]',
             id_shop_group=f'[{join_group_ids}]',
+            **PRICELIST_ROW_FILTERS,
         )
 
         # 1. Fetch records for specific `id_group`
@@ -1173,12 +1272,16 @@ class PrestaShopApiClient(AbsApiClient):
 
     def _parse_prices_vals(self, record):
         price = record['price']
-        if price.startswith('-'):
+        # A negative price (-1) means "do not override the price", while 0 is a real (free) price,
+        # so the flag is the only way to tell them apart after `fixed_price` is cast to float
+        has_fixed_price = not price.startswith('-')
+        if not has_fixed_price:
             price = False
 
         vals = {
             'id': int(record['id']),
             'fixed_price': float(price),
+            'has_fixed_price': has_fixed_price,
             'reduction': float(record['reduction']),
             'reduction_type': record['reduction_type'],
             'min_quantity': float(record['from_quantity']),
@@ -1195,37 +1298,61 @@ class PrestaShopApiClient(AbsApiClient):
         self._export_specific_price_multi(tmpl_data, updating)
 
         # 2. Export `variant` prices
+        template_groups = {rule['external_group_id'] for rule in tmpl_data.prices}
         for variant_data in var_data_list:
+            # The only variant of a simple product shares its rows with the template. Without rules of its own it only
+            # clears the "All Groups" rows, so it must not run after the template has just exported such a row.
+            is_simple_product = variant_data._parse_template_and_combination()[1] == IS_FALSE
+            if not variant_data.prices and is_simple_product and IS_FALSE in template_groups:
+                continue
+
             self._export_specific_price_multi(variant_data, updating)
 
         return tmpl_data, var_data_list
 
     def _export_specific_price_multi(self, data_class, updating):
+        if not data_class.prices:
+            # Without rules only the "All Groups" rows of deleted rules may be left. They are not tracked any more, so
+            # they are cleared only when "All Groups" is mapped; otherwise they were made in the back office.
+            if not data_class.force_sync_pricelist or IS_FALSE not in self._settings.get('mapped_group_codes', ()):
+                return data_class
+
         force_unlink = data_class.force_sync_pricelist or not updating
         tmpl_id, comb_id = data_class._parse_template_and_combination()
-        external_group_ids = data_class.join_external_groups()
+        external_group_ids = data_class.join_external_groups() or IS_FALSE
 
-        existing_price_ids = self._client.model('specific_price').search({
-            'id_product': f'[{tmpl_id}]',
-            'id_product_attribute': f'[{comb_id}]',
-            'id_group': f'[{external_group_ids}]',
-        })
-        if existing_price_ids:
+        existing_prices = self._client.model('specific_price').search_read(
+            filters={
+                'id_product': f'[{tmpl_id}]',
+                'id_product_attribute': f'[{comb_id}]',
+                'id_group': f'[{external_group_ids}]',
+                **PRICELIST_ROW_FILTERS,
+            },
+            fields=['id', 'id_group', 'id_currency', 'from_quantity', 'from', 'to'],
+        )
+        searched_ids = [int(row['id']) for row in existing_prices]
+
+        if existing_prices:
             if force_unlink:
-                res = existing_price_ids.delete()
+                # Rows these rules wrote before go in any currency: the pricelist currency may have changed.
+                own_ids = data_class.parsed_external_items()
+                to_unlink_prices_ids = [
+                    int(row['id']) for row in existing_prices
+                    if int(row['id']) in own_ids or self._price_row_in_scope(row, data_class.prices)
+                ]
             else:
-                to_unlink_prices = self._find_to_unlink_prices(
-                    data_class,
-                    existing_price_ids,
-                )
-                to_unlink_prices_ids = to_unlink_prices.ids
-                res = to_unlink_prices.delete()
+                to_unlink_prices_ids = self._find_to_unlink_prices(data_class, existing_prices)
 
+            res = self._client.model('specific_price').get(to_unlink_prices_ids).delete()
+
+            if not force_unlink:
                 data_class.update_unlinked(to_unlink_prices_ids)
 
             if not res:
                 data_class.update_unlinked([])
                 return data_class
+
+        self._delete_leftover_item_rows(data_class, searched_ids)
 
         for price_rule in data_class.prices:
             res = self._export_specific_price_one(tmpl_id, comb_id, price_rule)
@@ -1248,10 +1375,13 @@ class PrestaShopApiClient(AbsApiClient):
         extra_vals = {
             'id_product': tmpl_id,
             'id_product_attribute': comb_id,
-            'price': str(rule['price'] or -1),  # Negative number is important for non `fixed-price`
+            # Negative number is important for non `fixed-price`. A price of 0 counts only with the flag: jobs queued
+            # before the flag was added carry 0 for discounts too
+            'price': str(rule['price']) if rule['price'] or rule.get('has_fixed_price') else '-1',
             'reduction': str(rule['reduction']),
             'reduction_type': rule['reduction_type'],
             'id_group': rule['external_group_id'],
+            'id_currency': self._rule_currency_id(rule),
             'from_quantity': str(rule['min_quantity']),
             'to': self._format_price_rule_date(rule['date_end']),
             'from': self._format_price_rule_date(rule['date_start']),
@@ -1260,29 +1390,43 @@ class PrestaShopApiClient(AbsApiClient):
         vals.update(extra_vals)
         return vals
 
-    def _find_to_unlink_prices(self, data_class, existing_item_ids):
+    def _delete_leftover_item_rows(self, data_class, searched_ids):
+        """Delete rows the connector wrote for these items earlier that the search above did not cover.
+
+        Such rows sit on another product, combination or group: 2.4.0 exported a variant rule as a product row,
+        and a mapping moved to another group leaves the old group's row. Rows created outside the connector are
+        not tracked, so they are never touched here.
+        """
+        leftover_ids = [x for x in data_class.parsed_external_items() if x not in searched_ids]
+        if not leftover_ids:
+            return
+
+        id_filter = '|'.join(str(x) for x in leftover_ids)
+        self._client.model('specific_price').search({'id': f'[{id_filter}]'}).delete()
+
+        # Forget them in Odoo, including rows already deleted in PrestaShop.
+        data_class.update_unlinked(list(data_class.unlinked) + leftover_ids)
+
+    def _find_to_unlink_prices(self, data_class, existing_prices):
         # 1. Filter previously added
         outdated_external_ids = data_class.parsed_external_items()
         ids_to_unlink = [
-            x.id for x in existing_item_ids if x.id in outdated_external_ids
+            int(row['id']) for row in existing_prices if int(row['id']) in outdated_external_ids
         ]
-        # 2. Filter records with the same period of time
-        twin_list = [
-            (
-                self._format_price_rule_date(x['date_start']),
-                self._format_price_rule_date(x['date_end']),
+        # 2. Filter records with the same quantity and period of time: other quantities belong to other items.
+        for rule in data_class.prices:
+            twin = (
+                float(rule['min_quantity'] or 0),
+                self._format_price_rule_date(rule['date_start']),
+                self._format_price_rule_date(rule['date_end']),
             )
-            for x in data_class.prices
-        ]
+            ids_to_unlink.extend(
+                int(row['id']) for row in existing_prices
+                if (float(row['from_quantity'] or 0), row['from'], row['to']) == twin
+                and self._price_row_in_scope(row, [rule])
+            )
 
-        for rec in existing_item_ids:
-            key = (getattr(rec, 'from'), getattr(rec, 'to'))
-            if key in twin_list:
-                ids_to_unlink.append(rec.id)
-
-        ids_to_unlink.sort()
-        existing_item_ids._ids = list(set(ids_to_unlink))
-        return existing_item_ids
+        return sorted(set(ids_to_unlink))
 
     def _format_price_rule_date(self, value):
         if not value:
@@ -1875,16 +2019,13 @@ class PrestaShopApiClient(AbsApiClient):
             return {}
 
         company_name = presta_address['company']
+        # DNI is a personal ID; it identifies a company only when the store marks the address as one
+        company_reg_number = presta_address['vat_number']
         if company_name:
-            # Use DNI field instead because for some countries (like Spain) there can be NIF
-            # number for company
-            company_reg_number = presta_address['vat_number'] or presta_address['dni']
+            company_reg_number = company_reg_number or presta_address['dni']
 
-            # There should be no personal tax ID
-            person_id_number = ''
-        else:
-            company_reg_number = ''
-            person_id_number = presta_address['dni']
+        # There should be no personal tax ID for a company contact
+        person_id_number = '' if company_name else presta_address['dni']
 
         address = {
             'id': '',

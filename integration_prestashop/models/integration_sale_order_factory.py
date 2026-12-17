@@ -13,7 +13,13 @@ class IntegrationSaleOrderFactory(models.TransientModel):
         if not self.integration_id.is_integration_prestashop:
             return price
 
-        return order.currency_id.round(price)
+        # A unit price is multiplied by qty, so it follows Product Price but never loses the currency's decimals.
+        precision = max(
+            self.env['decimal.precision'].precision_get('Product Price'),
+            order.currency_id.decimal_places,
+        )
+
+        return float_round(price, precision_digits=precision)
 
     def _get_sales_team_id(self, order_data):
         integration = self.integration_id

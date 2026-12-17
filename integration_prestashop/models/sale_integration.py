@@ -4,7 +4,7 @@ import re
 import pytz
 
 from datetime import datetime
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
@@ -170,13 +170,17 @@ class SaleIntegration(models.Model):
         inverse_name='integration_id',
     )
 
-    pricelist_mapping_ids = fields.Many2many(
+    pricelist_mapping_ids = fields.One2many(
         comodel_name='integration.product.pricelist.mapping',
+        inverse_name='integration_id',
         string='Pricelist Mappings',
-        compute='_compute_pricelist_mapping_ids',
-        readonly=False,
-        default=lambda self: self._get_default_pricelist_mapping_ids(),
         help='Manage the mapping between Odoo pricelists and external pricelists from your e-commerce system.'
+    )
+
+    prestashop_currency_ids = fields.Json(
+        string='PrestaShop Currencies',
+        copy=False,
+        help='ISO code -> PrestaShop id of the active currencies, read when a customer group has several pricelists.',
     )
 
     def is_prestashop(self):
@@ -189,6 +193,13 @@ class SaleIntegration(models.Model):
         if self.is_integration_prestashop:
             result.update(
                 datetime_format=self.datetime_format,
+                multicurrency_group_codes=sorted(
+                    self._prestashop_multicurrency_mappings().external_pricelist_id.mapped('code')
+                ),
+                currency_ids=self.prestashop_currency_ids or {},
+                mapped_group_codes=sorted(set(
+                    self.pricelist_mapping_ids.filtered('pricelist_id').external_pricelist_id.mapped('code')
+                )),
             )
 
         return result
@@ -238,12 +249,6 @@ class SaleIntegration(models.Model):
             return action
 
         return super()._get_integration_auth_action()
-
-    def _get_default_pricelist_mapping_ids(self):
-        mappings = self.env['integration.product.pricelist.mapping'].search([
-            ('integration_id', '=', self.id),
-        ])
-        return mappings.ids
 
     def is_carrier_tracking_required(self):
         if self.is_prestashop():
@@ -308,12 +313,6 @@ class SaleIntegration(models.Model):
                     continue
 
             super(SaleIntegration, integration)._compute_orders_cut_off_datetime_str()
-
-    @api.depends('pricelist_mapping_ids')
-    def _compute_pricelist_mapping_ids(self):
-        for integration in self:
-            if integration.is_prestashop():
-                integration.pricelist_mapping_ids = [(6, 0, integration._get_default_pricelist_mapping_ids())]
 
     def get_class(self):
         self.ensure_one()
@@ -856,12 +855,52 @@ class SaleIntegration(models.Model):
     def fetch_pricelist_from_external(self):
         self.integrationApiImportPricelists()
 
-        self = self.with_context(active_id=self.id)
-        self.pricelist_mapping_ids = [(6, 0, self._get_default_pricelist_mapping_ids())]
-
         return self.display_integration_notification(
             _('Customer groups have been fetched.'), title=_('Fetch Customer Groups'), reload=True,
         )
+
+    def _prestashop_multicurrency_mappings(self):
+        """Pricelist mappings of the customer groups with several pricelists, whose special prices carry the
+        pricelist currency. A group with one mapped pricelist keeps the rows for every currency, as before.
+        """
+        self.ensure_one()
+        mappings = self.env['integration.product.pricelist.mapping'].search([
+            ('integration_id', '=', self.id),
+            ('pricelist_id', '!=', False),
+        ])
+        group_counts = Counter(rec.external_pricelist_id.id for rec in mappings)
+
+        return mappings.filtered(lambda rec: group_counts[rec.external_pricelist_id.id] > 1)
+
+    def _prestashop_ensure_currencies(self, mappings):
+        """Read the PrestaShop currencies again when a pricelist of `mappings` is in a currency not read yet."""
+        self.ensure_one()
+        known = self.prestashop_currency_ids or {}
+        missing = mappings.filtered(lambda rec: rec.pricelist_id.currency_id.name not in known)
+        if not missing:
+            return
+
+        currency_ids = self.adapter.get_currency_ids()
+        if currency_ids != known:
+            self.with_context(skip_write_actions=True).write({'prestashop_currency_ids': currency_ids})
+
+        missing = missing.filtered(lambda rec: rec.pricelist_id.currency_id.name not in currency_ids)
+        if missing:
+            es.raise_error(err_code='E602', err_msg=_(
+                'PrestaShop has no active currency %(currency)s, so customer group "%(group)s" cannot get the special '
+                'prices of pricelist "%(pricelist)s". Activate %(currency)s in PrestaShop, or map a pricelist in an '
+                'active currency to the group.'
+            ) % {
+                'currency': missing[0].pricelist_id.currency_id.name,
+                'group': missing[0].external_pricelist_id.name,
+                'pricelist': missing[0].pricelist_id.display_name,
+            }, support_contact=False)
+
+    def _export_pricelist_data(self, data, updating=False):
+        if self.is_integration_prestashop:
+            self._prestashop_ensure_currencies(self._prestashop_multicurrency_mappings())
+
+        return super()._export_pricelist_data(data, updating=updating)
 
     def _is_specific_price_duplicate_validation_enabled(self):
         return True
@@ -873,6 +912,7 @@ class SaleIntegration(models.Model):
             # Key used to detect duplicate specific priceses
             key = (
                 price.get('external_group_id') or '0',
+                price.get('currency_code') or '',
                 float(price.get('min_quantity') or 0.0),
                 price.get('date_start') or False,
                 price.get('date_end') or False,
@@ -886,7 +926,7 @@ class SaleIntegration(models.Model):
         return {k: v for k, v in grouped.items() if len(v) > 1}
 
     def _format_specific_price_conditions(self, key):
-        (group, qty, date_start, date_end, reduction, reduction_type, price, tax_included) = key
+        (group, currency, qty, date_start, date_end, reduction, reduction_type, price, tax_included) = key
         parts = []
 
         if price and price > 0:
@@ -912,6 +952,9 @@ class SaleIntegration(models.Model):
 
         if group and group != '0':
             parts.append(_('group %s') % group)
+
+        if currency:
+            parts.append(_('currency %s') % currency)
 
         return ' | '.join(parts)
 

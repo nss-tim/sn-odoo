@@ -12,6 +12,7 @@
                 </xpath>
 
                 <xpath expr="//field[@name='pricelist_id']" position="after">
+                    <field name="currency_id"/>
                     <button name="import_special_prices_mapping"
                             type="object"
                             string="Synchronize"

@@ -17,6 +17,9 @@ class PatchMixinTest:
     def read_one(self, item_id: str):
         return deepcopy(STORAGE[self._name][item_id])
 
+    def read_by_id(self, item_id: str):
+        return deepcopy(STORAGE[self._name].get(item_id)) or {}
+
     def search_read(self, filters: dict, **kw):
         if 'id' in filters:
             item_id = filters['id']

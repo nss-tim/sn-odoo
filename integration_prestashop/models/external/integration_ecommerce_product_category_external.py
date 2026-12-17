@@ -2,6 +2,8 @@
 
 from odoo import models, fields
 
+from odoo.addons.integration.tools import IS_TRUE
+
 
 class IntegrationEcommerceProductCategoryExternal(models.Model):
     _inherit = 'integration.ecommerce.product.category.external'
@@ -14,7 +16,8 @@ class IntegrationEcommerceProductCategoryExternal(models.Model):
     )
 
     def _post_import_external_one(self, adapter_external_record):
-        self.is_root_category = adapter_external_record.get('is_root_category', False)
+        # The webservice sends '0' or '1', and Odoo reads any non-empty string as True.
+        self.is_root_category = adapter_external_record.get('is_root_category') == IS_TRUE
 
     def _get_parent_recursively(self, parents=None):
         parent_list = parents or list()

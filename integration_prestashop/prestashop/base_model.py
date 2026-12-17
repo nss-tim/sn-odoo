@@ -6,6 +6,8 @@ import logging
 from odoo import _
 from odoo.exceptions import ValidationError
 
+from .webservice import PrestaShopAPIError
+
 
 _logger = logging.getLogger(__name__)
 
@@ -145,7 +147,9 @@ class BaseModel:
 
         # If there are any shop IDs, we need to add them to the filters
         if shop_specific and self._shop_ids:
-            filters['filter[id_shop]'] = ','.join(str(x) for x in self._shop_ids)
+            # PrestaShop reads filter values only inside brackets: without them `1|3` is compared
+            # as one value, which MySQL turns into the first shop id.
+            filters['filter[id_shop]'] = f'[{"|".join(str(x) for x in self._shop_ids)}]'
 
         ids = self._client.search(
             self._plural_name,
@@ -173,7 +177,9 @@ class BaseModel:
 
         # If there are any shop IDs, we need to add them to the filters
         if shop_specific and self._shop_ids:
-            options['filter[id_shop]'] = ','.join(str(x) for x in self._shop_ids)
+            # PrestaShop reads filter values only inside brackets: without them `1|3` is compared
+            # as one value, which MySQL turns into the first shop id.
+            options['filter[id_shop]'] = f'[{"|".join(str(x) for x in self._shop_ids)}]'
 
         if fields:
             join_fields = ','.join(str(x) for x in fields)
@@ -234,6 +240,25 @@ class BaseModel:
             with_translation=True,
         )
         return record_list[0] if record_list else dict()
+
+    def read_by_id(self, item_id):
+        """Fetch a single record by its ID with a direct GET request.
+
+        Unlike `read_one()`, a direct GET is not narrowed to the current shop context, so the record
+        is returned regardless of the shop it belongs to. Shop-dependent fields still hold the values
+        of the current shop context.
+
+        :param item_id: external record ID
+        :return: dict with the record data, empty dict if the record does not exist
+        """
+        try:
+            data = self._client.get(self._plural_name, item_id)
+        except PrestaShopAPIError as ex:
+            if ex.error_code == 404:
+                return dict()
+            raise
+
+        return data.get(self._name) or dict()
 
     def refresh(self):
         data = self._read()

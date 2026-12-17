@@ -8,10 +8,13 @@ from odoo.addons.integration.exceptions import ErrorStore as es
 class IntegrationProductPricelistExternal(models.Model):
     _inherit = 'integration.product.pricelist.external'
 
-    def import_special_prices_external(self):
+    def import_special_prices_external(self, pricelist_id=None):
         integration = self.integration_id
         if not integration.is_integration_prestashop:
             raise es.UserError(_('This function is not implemented.'))
+
+        mappings = integration._prestashop_multicurrency_mappings()
+        integration._prestashop_ensure_currencies(mappings.filtered(lambda rec: rec.external_pricelist_id == self))
 
         adapter = integration.adapter
         external_codes_read = self.env['integration.product.template.external'].search_read(
@@ -20,12 +23,19 @@ class IntegrationProductPricelistExternal(models.Model):
         )
         external_codes = {x['code'] for x in external_codes_read}
 
-        params = dict(id_group=self.code)
+        if pricelist_id:
+            pricelist = self.env['product.pricelist'].browse(pricelist_id)
+        else:
+            pricelist = self.mapping_model.to_odoo(integration, self.code)
+
+        params = dict(
+            id_group=self.code,
+            currency_code=pricelist.currency_id.name,
+        )
         external_data = adapter.get_special_prices(external_codes, **params)
         if not external_data:
             return _('Special prices for External Group "%s" not found.') % self.name
 
-        pricelist = self.mapping_model.to_odoo(integration, self.code)
         pricelist = pricelist.with_context(
             company_id=integration.company_id.id,
             default_integration_id=integration.id,

@@ -7,6 +7,18 @@ from odoo.exceptions import UserError
 class ProductPricelist(models.Model):
     _inherit = 'product.pricelist'
 
+    def write(self, vals):
+        result = super().write(vals)
+        if 'currency_id' in vals:
+            # A mapping checks the currencies of its customer group only when the mapping itself changes.
+            mappings = self.env['integration.product.pricelist.mapping'].sudo().search([
+                ('pricelist_id', 'in', self.ids),
+            ])
+            mappings._check_prestashop_group_currencies()
+            mappings._check_prestashop_currencies()
+
+        return result
+
     def trigger_force_export_prestashop(self):
         price_mapping_ids = self.env['integration.product.pricelist.mapping'].search([
             ('pricelist_id', 'in', self.ids),
@@ -125,7 +137,7 @@ class ProductPricelist(models.Model):
                 ON m.integration_id = %s
                 AND m.template_id = p.id
                 AND p.to_force_sync_pricelist = true
-                AND p.exclude_from_synchronization = false
+                AND p.exclude_from_synchronization IS NOT TRUE
         """
 
         self.env.cr.execute(query, (integration.id,))

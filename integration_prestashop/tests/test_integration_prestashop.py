@@ -9,6 +9,7 @@ from odoo.addons.integration.exceptions import ApiImportError
 from odoo.addons.integration.tests.config.integration_init import OdooIntegrationBase, load_xml
 
 from .patch.prestashop_api_patch import PrestashopAPIClientPatchTest, PrestashopClientPatchTest
+from .patch.storage import STORAGE
 
 
 ORDER_ID = '100501'
@@ -197,6 +198,45 @@ class TestIntegrationPrestashop(TestIntegrationPrestashopCommon):
         self.assertEqual(addresses[0]['type'], 'invoice')
         self.assertEqual(addresses[1]['company_name'], 'Secondary Company')
         self.assertEqual(addresses[1]['type'], 'other')
+
+    def test_parse_address_keeps_vat_without_company_name(self):
+        customer = {'email': 'buyer@example.com'}
+        address = {
+            'company': '',
+            'vat_number': 'ESB12345678',
+            'dni': '12345678Z',
+            'firstname': 'Test',
+            'lastname': 'Buyer',
+            'address1': 'Main St 1',
+            'address2': '',
+            'city': 'Valencia',
+            'id_country': '13',
+            'id_state': '0',
+            'phone': '',
+            'phone_mobile': '',
+            'other': '',
+        }
+
+        parsed = self.adapter._parse_address(customer, address)
+
+        self.assertFalse(parsed['company_name'])
+        self.assertEqual(parsed['company_reg_number'], 'ESB12345678')
+        self.assertEqual(parsed['person_id_number'], '12345678Z')
+
+        # A company can carry its NIF in DNI instead of the VAT field
+        address.update({'company': 'Buyer Ltd', 'vat_number': ''})
+        parsed = self.adapter._parse_address(customer, address)
+
+        self.assertEqual(parsed['company_name'], 'Buyer Ltd')
+        self.assertEqual(parsed['company_reg_number'], '12345678Z')
+        self.assertFalse(parsed['person_id_number'])
+
+        # A personal DNI alone does not identify a company
+        address.update({'company': ''})
+        parsed = self.adapter._parse_address(customer, address)
+
+        self.assertFalse(parsed['company_reg_number'])
+        self.assertEqual(parsed['person_id_number'], '12345678Z')
 
     def test_convert_product_fields_in_and_out(self):
         t, (v1, v2), errors, __ = self.integration._import_external_product(
@@ -497,7 +537,7 @@ class TestIntegrationPrestashop(TestIntegrationPrestashopCommon):
 
         self.assertEqual(data['payment_transactions'], [])
 
-    def test_order_line_price_is_rounded_by_order_currency(self):
+    def test_order_line_price_is_rounded_by_product_price_precision(self):
         input_file = self.env['sale.integration.input.file'].with_context(
             skip_create_order_from_input=True,
         ).create({
@@ -515,13 +555,32 @@ class TestIntegrationPrestashop(TestIntegrationPrestashopCommon):
             ], limit=1).id,
         })
 
+        precision = self.env.ref('product.decimal_price')
+
+        precision.digits = 2
         self.assertEqual(
             factory._prepare_order_line_price(order, 33.057851),
             33.06,
         )
+
+        kwd = self.env.ref('base.KWD')
+        kwd.active = True
+        order_kwd = self.env['sale.order'].new({
+            'company_id': self.company.id,
+            'pricelist_id': self.env['product.pricelist'].create({
+                'name': 'KWD',
+                'currency_id': kwd.id,
+            }).id,
+        })
         self.assertEqual(
-            factory._prepare_order_line_price(order, 79.032320),
-            79.03,
+            factory._prepare_order_line_price(order_kwd, 12.605),
+            12.605,
+        )
+
+        precision.digits = 6
+        self.assertEqual(
+            factory._prepare_order_line_price(order, 33.057851),
+            33.057851,
         )
 
     def test_create_order_from_input(self):
@@ -827,6 +886,47 @@ class TestIntegrationPrestashop(TestIntegrationPrestashopCommon):
         payment.ensure_one()
         self.assertTrue(payment.state in ('paid', 'in_process'))
         self.assertEqual(round(payment.amount, 2), 1435.06)
+
+    def test_create_order_matches_company_by_vat_without_company_name(self):
+        self.patch(type(self.env['integration.workflow.pipeline.line']), 'call_next_step_job', lambda self: None)
+
+        self.integration.write({
+            'customer_company_vat_field': self.env['ir.model.fields']._get('res.partner', 'ref').id,
+            'use_vat_only_company_search': True,
+            'ignore_vat_validation': True,
+        })
+        company = self.env['res.partner'].create({
+            'name': 'VAT Only Company',
+            'is_company': True,
+            'company_id': self.company.id,
+            'ref': 'REG456',
+        })
+
+        # The store address carries a VAT number but no company name
+        with patch.dict(STORAGE['address']['6'], {'vat_number': 'REG456'}):
+            self.integration.test_method_parameter = ORDER_ID
+            input_file = self.integration.integrationApiReceiveOrder()
+
+        input_file.update_required = False
+        input_file = self._set_permissions(input_file)
+        self.integration.discount_product_id = self.env.ref(
+            'integration_prestashop.prestashop_product_product_discount').id
+
+        order = input_file.process_no_job()
+
+        self.assertEqual(order.partner_id.name, 'TestPresta Customer')
+        self.assertEqual(order.partner_id.parent_id, company)
+        self.assertEqual(order.partner_id.company_type, 'person')
+        # The VAT only identifies the company, it is not copied to the contact
+        self.assertFalse(order.partner_id.ref)
+        self.assertFalse(order.partner_id.external_company_name)
+        self.assertEqual(
+            self.env['res.partner'].search_count([
+                ('ref', '=', 'REG456'),
+                ('is_company', '=', True),
+            ]),
+            1,
+        )
 
     def test_export_out_of_stock_option_existing_product(self):
         template = self.product1.product_tmpl_id

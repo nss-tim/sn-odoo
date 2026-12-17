@@ -15,6 +15,35 @@ Get started with our installation and configuration guide: https://ventortech.at
 Release Notes
 -------------
 
+* 2.5.0 (2026-12-17)
+    - [NEW] Added special prices per currency for PrestaShop: in "Pricelist Mappings" on the "Pricelists" tab, a customer group can have one pricelist per currency, and each pricelist is exported in its currency. A group with one pricelist still gets its prices in all currencies.
+    - [NEW] Added "Orders", "Unprocessed", "Products" and "Failed Jobs" buttons to the store form, with the same counters as the store card in "Stores".
+    - [IMP] Improved the speed of stock changes, such as validating a delivery, for products used in many kits: only the changed variants and the kits built from them are exported, not all variants of the related products.
+    - [IMP] Improved "Search Companies by VAT Number Only": the company is now also found when the customer left the company name empty in the store. If several companies have this VAT number, the import stops and lists them.
+    - [IMP] Improved 'Calculate Stock for "Manufacture" BoMs': products with a "Subcontracting" BoM are now counted too.
+    - [IMP] Removed "Re-fetch on Next Process" from external orders that already have a sales order, where it had no effect.
+    - [FIX] Fixed product export to PrestaShop 9.2 failing with 'parameter "new" not writable. Please remove this attribute of this XML'.
+    - [FIX] Fixed PrestaShop special prices: a variant's price replaced the product's price for the customer group, changing one quantity tier deleted the other tiers, and a deleted rule was not removed while the product kept other rules in that group.
+    - [FIX] Fixed pricelist export deleting PrestaShop special prices: "All Groups" prices of products with rules only on variants, or without variants after one of their rules was deleted, and prices made for one customer, cart or catalog price rule.
+    - [FIX] Fixed unit prices of PrestaShop order lines being rounded to the currency's decimals instead of the "Product Price" decimal accuracy, so line totals differed from PrestaShop when the quantity is above 1.
+    - [FIX] Fixed "Import Special Prices" failing with 'Unsupported pricelist configuration detected for product ...' when a PrestaShop special price keeps the initial price and has no discount.
+    - [FIX] Fixed PrestaShop special prices of 0: they were skipped on import and exported as the full price. A pricelist rule with "Fixed Price" 0 now makes the product free for the customer group in the store.
+    - [FIX] Fixed "Import Customers" importing only the customers of the default shop in a PrestaShop multistore setup. Customers of every shop set in the store settings are now imported.
+    - [FIX] Fixed stock export updating only the first PrestaShop shop when several shops are set in the store settings and "Shared Stock" is off.
+    - [FIX] Fixed "Export Inventory Now", "Scheduled Inventory Sync", "Export Stock to Stores" and order cancellation failing with "Expected singleton: job.log(...)" when several products are involved (Odoo 17.0 and 18.0 only).
+    - [FIX] Fixed payments and refunds being registered in the wrong currency ("Auto-Apply Payments from E-Commerce System", "Enable Returns & Refunds Sync") when the payment journal has another currency: for example, DKK 2,800 became EUR 2,800.
+    - [FIX] Fixed an order without a company name going to a company or to one of its contacts, for example when the customer had ordered for that company before. Such orders now go to a separate contact.
+    - [FIX] Fixed imported orders getting no fiscal position when the billing name differs from the customer name: a customer without a country now gets the country of its billing or shipping address (Odoo 19.0 and 20.0 only).
+    - [FIX] Fixed a second contact with the same name being created when the billing name differs from the customer name only in spaces.
+    - [FIX] Fixed "Order Total Difference Correction" not being applied to orders with a total of 0, for example orders paid in full with a coupon or a gift card.
+    - [FIX] Fixed order import failing with "'res.partner' object has no attribute 'simple_vat_check'" for a company VAT number from outside the EU when "VAT Number Validation" is installed (Odoo 19.0 only).
+    - [FIX] Fixed kit stock not being exported by "Scheduled Inventory Sync" and "Export Inventory Now", or after a change to a Bill of Materials. A changed Bill of Materials no longer sends stock to stores with "Real-Time Inventory Updates" off.
+    - [FIX] Fixed 'Calculate Stock for "Manufacture" BoMs' sending too much stock when the product has a BoM that is not used, such as a BoM of another variant, or when a component is on several BoM lines.
+    - [FIX] Fixed translated texts of products, categories and attributes being replaced on import by the text of a store language that has no language in Odoo.
+    - [FIX] Fixed further payments of an order being skipped with "No unpaid invoices found for this order" when an earlier payment left the invoice "In Payment" with an amount still to pay (Odoo 18.0, 19.0 and 20.0 only).
+    - [FIX] Other improvements and fixes implemented to boost overall performance, stability, and reliability.
+    - [NOTE] If you export pricelists to PrestaShop, run "Export Pricelists to PrestaShop" once after updating: it moves the special prices of variants from the product to their combinations.
+
 * 2.4.1 (2026-12-09)
     - [FIX] Other improvements and fixes implemented to boost overall performance, stability, and reliability.
 
@@ -24,12 +53,13 @@ Release Notes
     - [IMP] Improved order import on stores with many tax rates: a tax unknown to Odoo is now requested on its own instead of downloading the whole tax table. The same applies to Action > "Import Taxes" on External Taxes.
     - [IMP] Removed the "Dynamic Attribute Import Mode" setting. Variant attributes created by import now always use "Instantly", and existing attributes keep their mode. To keep an attribute dynamic, create it in Odoo before the import.
     - [IMP] Improved the background jobs that apply imported stock levels: the title names the product and location, and the result shows the new stock level or why the product was skipped (kit, not tracked, tracked by lots or serial numbers).
+    - [FIX] Fixed stock import from the store skipping products tracked by quantity (Odoo 20.0 only).
     - [FIX] Fixed product webhooks from PrestaShop versions older than 1.7.8 failing with '"product_type" not found in the post data'.
-    - [FIX] Fixed virtual products being imported as storable products instead of services. Existing products are not changed.
+    - [FIX] Fixed virtual products being imported as storable products instead of services (Odoo 18.0, 19.0 and 20.0 only). Existing products are not changed.
     - [FIX] Fixed "Open External", "Open Mappings" and "Import External Records From E-Commerce System" on a failed job not working for connector-specific records, such as PrestaShop feature values. Buttons that cannot work are now hidden.
     - [FIX] Fixed "Export Stock to Stores" on a product sending stock to stores where stock synchronization is turned off. The notification now lists the skipped stores.
     - [FIX] Fixed "Run Validation Test" checking the products of all companies in multi-company databases, which could time out and report false duplicated references.
-    - [FIX] Fixed stock export jobs started by "Export Stock to Stores" or by the scheduled stock export not being listed in "View Synchronization History" of the product.
+    - [FIX] Fixed stock export jobs started by "Export Stock to Stores" or by the scheduled stock export not being listed in "View Synchronization History" of the product. Only jobs created after the update are listed (Odoo 17.0 and 18.0 only).
     - [FIX] Fixed the status menu in the top bar stacking breadcrumbs with every click, and showing an empty frame when there are no active stores. It now offers a "Go to Stores" button in that case.
     - [FIX] Fixed the configuration check asking to add extension modules, such as Shopify Payout Reports, to "server_wide_modules" in "odoo.conf".
     - [FIX] Fixed the empty "External Company Name" field being shown when adding a contact or address on the partner form.
@@ -575,7 +605,7 @@ Release Notes
 * 1.3.1 (2021-10-18)
     - Added synchronization of partner language and partner email (to delivery and shipping address).
 
-* 1.3 (2021-10-02)
+* 1.3.0 (2021-10-02)
     - Automapping of the Countries, Country States, Languages, Payment Methods.
     - Added Default Sales Team to Sales Order created via E-Commerce Integrations.
     - Added synchronization of VAT and Personal Identification Number field.
@@ -584,11 +614,11 @@ Release Notes
 * 1.2.1 (2021-09-21)
     - Fixed regression issue with initial creation of the product with combination not working properly.
 
-* 1.2 (2021-09-20)
+* 1.2.0 (2021-09-20)
     - Added possibility to define field mappings and specify if field should be updatable or not.
     - Avoid creation of duplicated products under some conditions.
 
-* 1.1 (2021-06-28)
+* 1.1.0 (2021-06-28)
     - Add field for Delivery Notes on Sales Order.
     - Added configuration to define on Sales Integration which fields should be used on SO and Delivery Order for Delivery Notes.
     - Allow to specify which product should be exported to which channel.
@@ -610,7 +640,7 @@ Release Notes
     - Added PS_TIMEZONE settings field to correctly handle case when PrestaShop is in different timezone.
     - Added Check Connection support.
 
-* 1.0 (2021-03-23)
+* 1.0.0 (2021-03-23)
     - Odoo integration with PrestaShop.
 
 |

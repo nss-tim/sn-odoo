@@ -133,6 +133,8 @@ class Product(BaseModel):
             'quantity',
             'position_in_category',
             'low_stock_threshold',
+            # Read-only since PrestaShop 9, which rejects a body that echoes it back.
+            'new',
         ]
         for field in fields:
             try:
